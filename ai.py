@@ -64,13 +64,19 @@ MODEL_CACHE_SECONDS = 3600
 SETTINGS_VERSION = 2
 SIGNATURE_PREFIX = "✦ GPT · "
 PREFERRED_MODELS = (
+    "gpt-6.2-sol",
+    "gpt-6.2-astra",
     "gpt-6.1-sol",
     "gpt-6.1-terra",
     "gpt-6-astra",
     "gpt-6-sol",
     "gpt-6-luna",
 )
-MODEL_NAMES = {"gpt-6.1-terra": "GPT-6.1-Terra"}
+MODEL_NAMES = {
+    "gpt-6.2-sol": "GPT-6.2 Sol",
+    "gpt-6.2-astra": "GPT-6.2 Astra",
+    "gpt-6.1-terra": "GPT-6.1-Terra",
+}
 EFFORT_LABELS = {
     "none": "无",
     "minimal": "最低",
@@ -82,6 +88,7 @@ EFFORT_LABELS = {
     "ultra": "超高",
 }
 ALLOWED_EFFORTS = tuple(EFFORT_LABELS)
+GPT_62_EFFORTS = ("low", "medium", "high", "xhigh", "max")
 LOGIN_TASK: Optional[asyncio.Task] = None
 REQUEST_SEMAPHORE = asyncio.Semaphore(3)
 
@@ -326,6 +333,12 @@ def normalize_models(payload: dict) -> List[dict]:
     order = {model: index for index, model in enumerate(PREFERRED_MODELS)}
     result.sort(key=lambda item: order.get(item["id"], len(order)))
     return result
+
+
+def model_efforts(model: str) -> Tuple[str, ...]:
+    if model in {"gpt-6.2-sol", "gpt-6.2-astra"}:
+        return GPT_62_EFFORTS
+    return ALLOWED_EFFORTS
 
 
 def preferred_model(models: List[dict]) -> str:
@@ -704,6 +717,9 @@ async def request_answer(
 ) -> str:
     models = await fetch_models(settings)
     model = settings.get("model") or preferred_model(models)
+    effort = settings.get("effort")
+    if effort not in model_efforts(model):
+        effort = "medium"
     payload: Dict[str, Any] = {
         "model": model,
         "store": False,
@@ -714,7 +730,7 @@ async def request_answer(
         ],
         "tools": [{"type": "web_search"}],
         "tool_choice": "auto",
-        "reasoning": {"effort": settings.get("effort") or "medium"},
+        "reasoning": {"effort": effort},
     }
     token = await refresh_access_token(settings)
     text_parts: List[str] = []
@@ -868,8 +884,12 @@ async def menu(settings: dict) -> str:
             f"<code>,ai model {index}</code>",
         ])
     lines.extend(["", "推理强度："])
-    for effort in ALLOWED_EFFORTS:
-        suffix = "（当前）" if effort == settings.get("effort") else ""
+    efforts = model_efforts(settings.get("model", ""))
+    current_effort = settings.get("effort")
+    if current_effort not in efforts:
+        current_effort = "medium"
+    for effort in efforts:
+        suffix = "（当前）" if effort == current_effort else ""
         lines.extend([
             "",
             f"{html.escape(EFFORT_LABELS[effort])}　"
@@ -922,8 +942,9 @@ async def ai_command(client: Client, message: Message):
             return await temporary_feedback(message, "模型已切换为 " + str(models[index]["name"]))
         if fields[0].lower() == "effort":
             value = fields[1].lower() if len(fields) == 2 else ""
-            if value not in ALLOWED_EFFORTS:
-                return await temporary_feedback(message, "推理强度请选择：" + " / ".join(ALLOWED_EFFORTS))
+            efforts = model_efforts(settings.get("model", ""))
+            if value not in efforts:
+                return await temporary_feedback(message, "推理强度请选择：" + " / ".join(efforts))
             settings["effort"] = value
             save_settings(settings)
             return await temporary_feedback(message, "推理强度已切换为 " + EFFORT_LABELS[value])
