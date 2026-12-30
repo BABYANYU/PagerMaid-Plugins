@@ -218,6 +218,8 @@ REQUEST_TIMEOUT_SECONDS = 6
 # 这样偶发一次 API 请求失败时，不会马上把天气变成 --；
 # 但连续两次以上刷新失败后会停止把旧数据当成实时天气。
 MAX_WEATHER_AGE_SECONDS = 660
+# 实况通常按十几分钟更新；观测超过 45 分钟不再当作实时数据。
+MAX_OBSERVATION_AGE_SECONDS = 2700
 # ==========================================================
 
 
@@ -240,6 +242,8 @@ if not 0 <= NAME_UPDATE_SECOND <= 59:
 _weather_cache = {
     "text": None,
     "updated_at": None,
+    "observed_at": None,
+    "icon_valid_until": None,
 }
 
 BOLD_DIGITS = str.maketrans("0123456789", "𝟬𝟭𝟮𝟯𝟰𝟱𝟲𝟳𝟴𝟵")
@@ -271,30 +275,78 @@ def _safe_log(level, message):
         pass
 
 
-def weather_emoji(weather_text, weather_code=""):
-    """把中国天气网天气现象转换成昵称图标。"""
+def weather_kind(weather_text, weather_code=""):
     text = str(weather_text or "").strip()
-    code = str(weather_code or "").lower()
-    is_day = not code.startswith("n")
-    if not code.startswith(("d", "n")):
-        hour = datetime.now(CHINA_TZ).hour
-        is_day = 6 <= hour < 18
-
     if "雷" in text:
-        return "⛈️"
-    if any(word in text for word in ("雪", "冰粒", "冻雨")):
-        return "🌨️"
-    if any(word in text for word in ("雨", "阵雨")):
-        return "🌧️"
-    if any(word in text for word in ("雾", "霾", "沙", "尘")):
-        return "🌫️"
-    if "阴" in text:
-        return "☁️"
-    if "多云" in text:
-        return "🌤️" if is_day else "☁️"
-    if "晴" in text:
-        return "☀️" if is_day else "🌙"
-    return "🌡️"
+        kind = "thunder"
+    elif any(word in text for word in ("冻雨", "冰粒", "冰雹", "冰丸")):
+        kind = "ice"
+    elif "雨夹雪" in text or "雨雪" in text:
+        kind = "sleet"
+    elif "雪" in text:
+        kind = "snow"
+    elif any(word in text for word in ("大雨", "暴雨")):
+        kind = "heavy_rain"
+    elif "雨" in text:
+        kind = "rain"
+    elif "雾" in text:
+        kind = "fog"
+    elif "霾" in text:
+        kind = "haze"
+    elif any(word in text for word in ("沙", "尘")):
+        kind = "dust"
+    elif any(word in text for word in ("大风", "强风", "狂风", "台风", "阵风", "龙卷风")) or text in ("风", "有风"):
+        kind = "wind"
+    elif "阴" in text:
+        kind = "overcast"
+    elif "多云" in text:
+        kind = "cloudy"
+    elif "晴" in text:
+        kind = "clear"
+    else:
+        kind = "unknown"
+    code = str(weather_code or "").lower().strip()
+    match = re.fullmatch(r"[dn]?(\d{2})", code)
+    codes = {"00": "clear", "01": "cloudy", "02": "overcast", "03": "rain",
+             "04": "thunder", "05": "thunder", "06": "sleet", "18": "fog",
+             "19": "ice", "20": "dust", "29": "dust", "30": "dust", "31": "dust",
+             "49": "fog", "53": "haze", "54": "haze", "55": "haze", "56": "haze",
+             "57": "fog", "58": "fog"}
+    codes.update({f"{i:02d}": "rain" for i in (7, 8, 21)})
+    codes.update({f"{i:02d}": "heavy_rain" for i in (9, 10, 11, 12, 22, 23, 24, 25)})
+    codes.update({f"{i:02d}": "snow" for i in (*range(13, 18), *range(26, 29))})
+    code_kind = codes.get(match[1]) if match else None
+    # 同类天气的文字可能更具体，如阵雨代码对应“强阵雨”。
+    if {kind, code_kind} <= {"rain", "heavy_rain"}:
+        return "heavy_rain" if "heavy_rain" in (kind, code_kind) else "rain"
+    if kind == "ice" and code_kind == "thunder" and "冰雹" in text:
+        return "ice"
+    if kind == "wind" and code_kind in ("clear", "cloudy", "overcast"):
+        return "wind"
+    if kind != "unknown" and code_kind and kind != code_kind:
+        raise ValueError("天气文字与代码不一致，未使用该次数据")
+    return code_kind or kind
+
+
+_WEATHER_ICONS = {
+    "thunder": "⚡", "snow": "❄️", "sleet": "🌨️", "ice": "🧊",
+    "rain": "🌧️", "heavy_rain": "☔", "fog": "☁️", "haze": "☁️",
+    "wind": "💨", "dust": "💨", "overcast": "☁️",
+}
+
+
+def _weather_icon(kind, now):
+    # 不依赖实况代码中的 d/n；每次展示时按北京时间判断昼夜。
+    day = 6 <= now.astimezone(CHINA_TZ).hour < 18
+    if kind == "cloudy":
+        return "⛅" if day else "☁️"
+    if kind == "clear":
+        return "☀️" if day else "🌙"
+    return _WEATHER_ICONS.get(kind, "🌡️")
+
+
+def weather_emoji(weather_text, weather_code=""):
+    return _weather_icon(weather_kind(weather_text, weather_code), datetime.now(CHINA_TZ))
 
 
 def fetch_china_weather_current():
@@ -309,7 +361,7 @@ def fetch_china_weather_current():
     )
 
     with urlopen(request, timeout=REQUEST_TIMEOUT_SECONDS) as response:
-        payload = response.read().decode("utf-8").strip()
+        payload = response.read(65536).decode("utf-8").strip()
 
     start = payload.find("{")
     end = payload.rfind("}")
@@ -318,17 +370,109 @@ def fetch_china_weather_current():
     data = json.loads(payload[start:end + 1])
     if not isinstance(data, dict) or data.get("temp") in (None, ""):
         raise RuntimeError("中国天气网实况缺少温度")
+    if str(data.get("city") or data.get("cityid") or "") != CHINA_WEATHER_CITY_CODE:
+        raise ValueError("中国天气网实况站点不匹配")
     return data
 
 
-def fetch_weather_sync():
-    """使用中国天气网实况生成“天气图标 + 实时温度”。"""
-    current = fetch_china_weather_current()
-    raw_temperature = current.get("temp")
+def _station_snapshot(source, station, now):
+    # 仅解析本站实况区。逐小时预报和昨日观测不作为实时温度。
+    if not re.search(r'<a\b[^>]*href=["\x27](?:https://forecast\.weather\.com\.cn)?/town/weather1dn/'
+                     + re.escape(station) + r'\.shtml["\x27][^>]*>\s*今天\s*</a>', source):
+        raise ValueError("备用实况站点不匹配")
+    data = {}
+    match = re.search(r"\bvar\s+forecast_default\s*=\s*", source)
+    if match:
+        try:
+            obj = json.JSONDecoder().raw_decode(source, match.end())[0]
+            if isinstance(obj, dict):
+                data = obj
+        except ValueError:
+            pass
+    if any(data.get(k) in (None, "") for k in ("time", "temp", "weather")):
+        visible = re.sub(r"<!--.*?-->", "", source, flags=re.S)
+        panel = re.search(r'<div\s+class=["\x27]todayLeft["\x27][^>]*>(.{1,20000}?)(?=<div\s+class=["\x27]todayRight|</body>|\Z)', visible, re.S)
+        section = panel[1] if panel else ""
+        clock = re.search(r'>\s*(\d{1,2}:\d{2})\s*实况\s*<', section)
+        temp = re.search(r'<span\s+class=["\x27]temp["\x27]>\s*(-?\d+(?:\.\d+)?)\s*</span>\s*<span\s+class=["\x27]tempUnit["\x27]>\s*℃', section)
+        weather = re.search(r'<div\s+class=["\x27]weather dis["\x27]>\s*([^<]{1,24})</div>', section)
+        if not (clock and temp and weather):
+            raise ValueError("备用实况字段缺失")
+        data = {"time": clock[1], "temp": temp[1], "weather": weather[1].strip(),
+                "date": data.get("date")}
+    if not data.get("date"):
+        # 页面只显示时分，跨午夜时允许回溯到昨日，仍须通过 45 分钟时效检查。
+        clock = datetime.strptime(str(data["time"]), "%H:%M")
+        stamp = now.replace(hour=clock.hour, minute=clock.minute, second=0, microsecond=0)
+        if stamp > now + timedelta(minutes=5):
+            stamp -= timedelta(days=1)
+        data["date"] = stamp.strftime("%Y-%m-%d")
+    return data
 
-    temperature = round_half_up(float(raw_temperature))
-    icon = weather_emoji(current.get("weather"), current.get("weathercode"))
-    return f"{icon}{to_bold_digits(temperature)}°𝗖"
+
+def fetch_station_current():
+    station = CHINA_WEATHER_CITY_CODE
+    if not re.fullmatch(r"[0-9]{9}", station):
+        raise ValueError("地区编号异常")
+    url = f"https://forecast.weather.com.cn/town/weather1dn/{station}.shtml"
+    request = Request(url, headers={"User-Agent": "Mozilla/5.0 (PagerMaid weather plugin)"})
+    with urlopen(request, timeout=REQUEST_TIMEOUT_SECONDS) as response:
+        if response.geturl() != url or int(response.headers.get("Age", "0")) > MAX_OBSERVATION_AGE_SECONDS:
+            raise ValueError("备用实况页面地址或缓存时间异常")
+        source = response.read(1024 * 1024).decode("utf-8")
+    return _station_snapshot(source, station, datetime.now(CHINA_TZ))
+
+
+def observation_time(current, now):
+    date = str(current.get("date") or "")
+    clock = str(current.get("time") or "")
+    day = re.search(r"(?:(\d{4})[-年])?(\d{1,2})[-月](\d{1,2})(?:日)?", date)
+    hour = re.fullmatch(r"(\d{1,2}):(\d{2})", clock.strip())
+    if not day or not hour:
+        raise ValueError("实况缺少有效的观测日期或时间")
+    years = [int(day[1])] if day[1] else [now.year - 1, now.year, now.year + 1]
+    candidates = []
+    for year in years:
+        try:
+            candidates.append(datetime(year, int(day[2]), int(day[3]), int(hour[1]), int(hour[2]), tzinfo=CHINA_TZ))
+        except ValueError:
+            continue
+    if not candidates:
+        raise ValueError("实况观测时间无效")
+    observed = min(candidates, key=lambda candidate: abs((now - candidate).total_seconds()))
+    if not -300 <= (now - observed).total_seconds() <= MAX_OBSERVATION_AGE_SECONDS:
+        raise ValueError("实况观测时间已过期或异常")
+    return observed
+
+
+def _make_snapshot(current, now):
+    observed = observation_time(current, now)
+    raw = current["temp"]
+    if isinstance(raw, bool) or not -90 <= float(raw) <= 65:
+        raise ValueError("实况温度异常")
+    kind = weather_kind(current.get("weather"), current.get("weathercode"))
+    degrees = to_bold_digits(round_half_up(raw)) + "°𝗖"
+    return {"text": _weather_icon(kind, now) + degrees, "kind": kind,
+            "degrees": degrees, "observed_at": observed,
+            "icon_valid_until": observed + timedelta(seconds=MAX_OBSERVATION_AGE_SECONDS)}
+
+
+def fetch_weather_sync():
+    unknown = None
+    errors = []
+    for get_current in (fetch_china_weather_current, fetch_station_current):
+        try:
+            current = get_current()
+            snapshot = _make_snapshot(current, datetime.now(CHINA_TZ))
+            if snapshot["kind"] != "unknown":
+                return snapshot
+            if unknown is None:
+                unknown = snapshot
+        except Exception as exc:
+            errors.append(get_current.__name__ + ": " + type(exc).__name__)
+    if unknown is not None:
+        return unknown
+    raise RuntimeError("中国天气网实况暂时不可用 " + ", ".join(errors))
 
 
 async def _run_blocking(func, *args):
@@ -343,15 +487,15 @@ async def refresh_weather_cache():
         return
     location_generation = _location_generation
     try:
-        weather_text = await asyncio.wait_for(
+        snapshot = await asyncio.wait_for(
             _run_blocking(fetch_weather_sync),
-            timeout=REQUEST_TIMEOUT_SECONDS + 2,
+            timeout=REQUEST_TIMEOUT_SECONDS * 2 + 2,
         )
         if location_generation != _location_generation:
             return _weather_cache["text"]
-        _weather_cache["text"] = weather_text
+        _weather_cache.update(snapshot)
         _weather_cache["updated_at"] = datetime.now(timezone.utc)
-        return weather_text
+        return snapshot["text"]
     except Exception:
         _safe_log("warning", "中国天气网刷新失败:\n" + traceback.format_exc())
         return _weather_cache["text"]
@@ -361,18 +505,23 @@ def _weather_cache_is_fresh():
     """判断最近一次成功的天气是否仍可继续显示。"""
     weather_text = _weather_cache.get("text")
     updated_at = _weather_cache.get("updated_at")
+    observed_at = _weather_cache.get("observed_at")
+    valid_until = _weather_cache.get("icon_valid_until")
 
-    if weather_text is None or updated_at is None:
+    if weather_text is None or updated_at is None or observed_at is None or valid_until is None:
         return False
 
     age = (datetime.now(timezone.utc) - updated_at).total_seconds()
-    return age <= MAX_WEATHER_AGE_SECONDS
+    now = datetime.now(timezone.utc)
+    observed_age = (now - observed_at).total_seconds()
+    return (0 <= age <= MAX_WEATHER_AGE_SECONDS and -300 <= observed_age <= MAX_OBSERVATION_AGE_SECONDS
+            and now < valid_until)
 
 
 async def get_display_weather():
     """只显示最近成功取得的天气数据；长期失效后显示占位符。"""
     if _weather_cache_is_fresh():
-        return _weather_cache["text"]
+        return _weather_icon(_weather_cache["kind"], datetime.now(CHINA_TZ)) + _weather_cache["degrees"]
     return "🌡️--°𝗖"
 
 
